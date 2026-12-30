@@ -274,6 +274,53 @@ class SeatbeltTests(unittest.TestCase):
         self.assertEqual((result.stdout, result.stderr), (b"outtail", b"err"))
         self.assertEqual((seen["stdout"], seen["stderr"]), (result.stdout, result.stderr))
 
+    def test_queued_job_cancels_before_running_job_exits(self):
+        from hypershell.client import Client
+
+        source = (ROOT / "profiles/macos/tool-execution.toml").read_text()
+        source = source.replace("[execution]", "[execution]\nallow_child_processes = false")
+        fifo = self.root / "release"
+        os.mkfifo(fifo)
+        release = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, release)
+
+        with Client(binary=RUNTIME) as client:
+            registered = client.request("policy.register", source=source, workspace=str(self.root))
+            policy = {key: registered[key] for key in ("instance_id", "generation")}
+            # Hold the launcher until the queued job has reported its final result.
+            script = "printf ready; read -r signal < release"
+            argv = ["/bin/bash", "--noprofile", "--norc", "-c", script]
+            active = client.request(
+                "job.run", **policy, argv=argv, stream_output=True, timeout_ms=5000
+            )["job_id"]
+            try:
+                ready = client.request("job.output", job_id=active, timeout_ms=1000)
+                self.assertGreater(ready["stdout_offset"], 0)
+                queued = client.request(
+                    "job.run", **policy, argv=["/usr/bin/touch", "cancelled"]
+                )["job_id"]
+                next_job = client.request("job.run", **policy, argv=["/usr/bin/true"])["job_id"]
+                pending = client.request("job.wait", job_id=queued, timeout_ms=50)
+                self.assertEqual(pending["type"], "job.pending")
+                self.assertEqual(pending["state"], "prepared")
+                client.request("job.kill", job_id=queued)
+                done = client.request("job.wait", job_id=queued, timeout_ms=1000)
+                self.assertEqual(done["type"], "job.done")
+                result = done["result"]
+                self.assertEqual(result["reason"]["kind"], "killed")
+                self.assertEqual(result["exit_code"], 137)
+                self.assertIsNone(result["pid"])
+                self.assertFalse(result["workload_executed"])
+                self.assertTrue(result["cleanup"]["completed"])
+                self.assertFalse(result["enforcement_installed"])
+                self.assertEqual(client.request("job.inspect", job_id=next_job)["state"], "prepared")
+            finally:
+                os.write(release, b"go\n")
+            self.assertEqual(client.request("job.wait", job_id=active)["result"]["exit_code"], 0)
+            done = client.request("job.wait", job_id=next_job, timeout_ms=1000)
+            self.assertEqual(done["result"]["exit_code"], 0)
+            self.assertFalse((self.root / "cancelled").exists())
+
     def test_sandbox_refuses_unsupported_isolation_and_closes_cleanly(self):
         from unittest.mock import patch
 

@@ -4,10 +4,11 @@ use hypershell_core::{
         CapturedStream, OutputStream, Stage, TaskControl, TaskOutcome, TaskSignal, TaskStop,
     },
     execution::{ExecutionError, TerminationReason},
-    unix_capture::{Readiness, drain, nonblocking},
+    unix_capture::{drain, nonblocking, Readiness},
 };
 use serde_json::json;
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{self, Read, Write},
     os::{
@@ -15,7 +16,10 @@ use std::{
         unix::process::{CommandExt, ExitStatusExt},
     },
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{
+        mpsc::{sync_channel, SyncSender, TrySendError},
+        Mutex, MutexGuard, TryLockError,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -23,18 +27,96 @@ use std::{
 #[derive(Debug, Default)]
 pub(super) struct Launcher {
     gate: Mutex<()>,
+    waiters: Mutex<VecDeque<(thread::ThreadId, SyncSender<()>)>>,
 }
+
+// A waiting turn removes itself on cancellation or unwind. An admitted turn owns
+// the original gate through process-group cleanup, including early returns.
+struct Turn<'a> {
+    launcher: &'a Launcher,
+    control: &'a TaskControl,
+    guard: Option<MutexGuard<'a, ()>>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut queue = self
+            .launcher
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(guard) = self.guard.take() {
+            drop(guard);
+        } else {
+            self.control.set_stop_waker(None);
+            let id = thread::current().id();
+            let first = queue.front().is_some_and(|w| w.0 == id);
+            queue.retain(|w| w.0 != id);
+            if !first {
+                return;
+            }
+        }
+        while let Some((_, wake)) = queue.front() {
+            // A full channel already has a wake pending.
+            if !matches!(wake.try_send(()), Err(TrySendError::Disconnected(_))) {
+                break;
+            }
+            queue.pop_front();
+        }
+    }
+}
+
 impl Launcher {
+    fn enter<'a>(&'a self, control: &'a TaskControl) -> Result<Option<Turn<'a>>, ExecutionError> {
+        let mut turn = Turn {
+            launcher: self,
+            control,
+            guard: None,
+        };
+        let id = thread::current().id();
+        let mut receiver = None;
+        loop {
+            // Serialize registration with gate release. Never block on the gate
+            // under this lock: the running turn needs it to wake the next one.
+            let mut queue = self
+                .waiters
+                .lock()
+                .map_err(|_| ExecutionError::WorkerStopped)?;
+            if queue.front().is_none_or(|w| w.0 == id) {
+                match self.gate.try_lock() {
+                    Ok(guard) => {
+                        turn.guard = Some(guard);
+                        if receiver.is_some() {
+                            queue.pop_front();
+                            control.set_stop_waker(None);
+                        }
+                        return Ok(Some(turn));
+                    }
+                    Err(TryLockError::Poisoned(_)) => return Err(ExecutionError::WorkerStopped),
+                    Err(TryLockError::WouldBlock) => {}
+                }
+            }
+            let wake = receiver.get_or_insert_with(|| {
+                let (tx, rx) = sync_channel(1);
+                control.set_stop_waker(Some(tx.clone()));
+                queue.push_back((id, tx));
+                rx
+            });
+            drop(queue);
+            if control.stop_reason().is_some() {
+                return Ok(None);
+            }
+            wake.recv().map_err(|_| ExecutionError::WorkerStopped)?;
+        }
+    }
+
     pub fn execute(
         &self,
         plan: &mut LaunchPlan,
         control: &TaskControl,
     ) -> Result<TaskOutcome, ExecutionError> {
         let queued = Instant::now();
-        let _guard = self
-            .gate
-            .lock()
-            .map_err(|_| ExecutionError::WorkerStopped)?;
+        let turn = self.enter(control)?;
         let queue_duration = queued.elapsed();
         if let Some(stop) = control.stop_reason() {
             let reason = stop_reason(stop);
@@ -50,6 +132,7 @@ impl Launcher {
                 details: json!({"enforcement_installed": false}),
             });
         }
+        let _turn = turn.ok_or(ExecutionError::WorkerStopped)?;
         let mut fds = [0; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error().into());
@@ -466,4 +549,118 @@ pub(super) fn close_inherited_fds(keep_through: i32) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        mpsc::{channel, Receiver, TryRecvError},
+        Arc,
+    };
+
+    const WAIT: Duration = Duration::from_secs(2);
+
+    fn task() -> Arc<TaskControl> {
+        Arc::new(TaskControl::new(None, 0, false))
+    }
+
+    fn enqueue(
+        launcher: &Arc<Launcher>,
+        task: &Arc<TaskControl>,
+    ) -> Receiver<Result<bool, ExecutionError>> {
+        let (tx, rx) = channel();
+        let launcher = Arc::clone(launcher);
+        let task = Arc::clone(task);
+        thread::spawn(move || {
+            let result = launcher
+                .enter(&task)
+                .map(|turn| turn.is_some() && task.stop_reason().is_none());
+            tx.send(result).unwrap();
+        });
+        rx
+    }
+
+    fn wait_for_queue(launcher: &Launcher, count: usize) {
+        let deadline = Instant::now() + WAIT;
+        while launcher.waiters.lock().unwrap().len() != count {
+            assert!(Instant::now() < deadline, "expected {count} waiting tasks");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn stop_before_registration_preserves_the_first_reason() {
+        let launcher = Arc::new(Launcher::default());
+        let active = task();
+        let _turn = launcher.enter(&active).unwrap().unwrap();
+        let queued = task();
+        queued.request_stop(TaskStop::Revoked);
+        queued.request_stop(TaskStop::Killed);
+        assert!(!enqueue(&launcher, &queued)
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap());
+        assert_eq!(queued.stop_reason(), Some(TaskStop::Revoked));
+        assert!(launcher.waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancelling_a_non_head_waiter_does_not_require_gate_release() {
+        let launcher = Arc::new(Launcher::default());
+        let active = task();
+        let turn = launcher.enter(&active).unwrap().unwrap();
+        let first = enqueue(&launcher, &task());
+        wait_for_queue(&launcher, 1);
+        let tail = task();
+        let last = enqueue(&launcher, &tail);
+        wait_for_queue(&launcher, 2);
+
+        tail.request_stop(TaskStop::Killed);
+        assert!(!last.recv_timeout(WAIT).unwrap().unwrap());
+        assert_eq!(launcher.waiters.lock().unwrap().len(), 1);
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
+
+        drop(turn);
+        assert!(first.recv_timeout(WAIT).unwrap().unwrap());
+        assert!(launcher.waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancelling_the_head_during_handoff_does_not_strand_the_next_task() {
+        let launcher = Arc::new(Launcher::default());
+        let active = task();
+        let turn = launcher.enter(&active).unwrap().unwrap();
+        let head = task();
+        let first = enqueue(&launcher, &head);
+        wait_for_queue(&launcher, 1);
+        let next = enqueue(&launcher, &task());
+        wait_for_queue(&launcher, 2);
+        head.request_stop(TaskStop::Killed);
+        drop(turn);
+        assert!(!first.recv_timeout(WAIT).unwrap().unwrap());
+        assert!(next.recv_timeout(WAIT).unwrap().unwrap());
+        assert!(launcher.waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn poisoned_gate_wakes_all_waiters_and_fails_closed() {
+        let launcher = Arc::new(Launcher::default());
+        let active = task();
+        let turn = launcher.enter(&active).unwrap().unwrap();
+        let waiting = [enqueue(&launcher, &task()), enqueue(&launcher, &task())];
+        wait_for_queue(&launcher, 2);
+        let failure = std::panic::catch_unwind(move || {
+            let _turn = turn;
+            panic!("active launcher failed");
+        });
+        assert!(failure.is_err());
+        for result in waiting {
+            assert!(matches!(
+                result.recv_timeout(WAIT).unwrap(),
+                Err(ExecutionError::WorkerStopped)
+            ));
+        }
+        assert!(launcher.waiters.lock().unwrap().is_empty());
+    }
 }

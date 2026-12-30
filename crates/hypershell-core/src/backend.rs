@@ -330,6 +330,8 @@ pub struct TaskControl {
     output_limit: usize,
     interactive_stdio: bool,
     stop: AtomicU8,
+    #[cfg(target_os = "macos")]
+    stop_waker: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     signals: AtomicU8,
     pid: AtomicU32,
     terminal: Mutex<Option<Arc<dyn JobTerminal>>>,
@@ -357,6 +359,8 @@ impl TaskControl {
             output_limit,
             interactive_stdio,
             stop: AtomicU8::new(0),
+            #[cfg(target_os = "macos")]
+            stop_waker: Mutex::new(None),
             signals: AtomicU8::new(0),
             pid: AtomicU32::new(0),
             terminal: Mutex::new(None),
@@ -412,6 +416,13 @@ impl TaskControl {
             .clone()
     }
 
+    /// Each task supports one waiting launcher. A new waker replaces the previous one.
+    /// Register before checking `stop_reason` so an earlier stop is still observed.
+    #[cfg(target_os = "macos")]
+    pub fn set_stop_waker(&self, waker: Option<std::sync::mpsc::SyncSender<()>>) {
+        *self.stop_waker.lock().unwrap_or_else(|e| e.into_inner()) = waker;
+    }
+
     pub fn request_stop(&self, reason: TaskStop) {
         let value = match reason {
             TaskStop::Killed => 1,
@@ -420,6 +431,17 @@ impl TaskControl {
         let _ = self
             .stop
             .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire);
+        #[cfg(target_os = "macos")]
+        {
+            let waker = self
+                .stop_waker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(waker) = waker {
+                let _ = waker.try_send(());
+            }
+        }
     }
 
     pub fn stop_reason(&self) -> Option<TaskStop> {
